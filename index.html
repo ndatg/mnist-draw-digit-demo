@@ -92,6 +92,58 @@
       gap: 16px;
       align-items: flex-start;
     }
+
+    h2 {
+      font-size: 22px;
+      font-weight: normal;
+      margin: 16px 0 4px;
+    }
+
+    /* The whole network: input pixels, hidden neurons, output neurons and
+       the paths between them */
+    #network-diagram {
+      display: block;
+      width: 100%;
+      height: auto;
+      font: 13px "CMU Typewriter Text", "Courier New", monospace;
+    }
+
+    .diagram-box {
+      position: relative;
+    }
+
+    .focus-row {
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+      margin-top: 8px;
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    /* The 784 weights of one hidden neuron, shown as a 28x28 picture */
+    #receptive-field {
+      flex: none;
+      width: 84px;
+      height: 84px;
+      image-rendering: pixelated;
+      border: 1px solid #000;
+    }
+
+    /* On a wide screen the hint sits on the diagram, in the empty corner under
+       the input grid, so it stays in view while the pointer is on a neuron.
+       The numbers are that corner of the 720x640 diagram in percent. */
+    @media (min-width: 600px) {
+      .focus-row {
+        position: absolute;
+        left: 1.1%;
+        top: 69.5%;
+        width: 33%;
+        flex-direction: column;
+        gap: 6px;
+        margin: 0;
+      }
+    }
   </style>
 </head>
 <body>
@@ -129,6 +181,30 @@
     Preprocessing follows MNIST: the drawing is cropped to the ink, scaled so that its longer side is
     20 pixels, and placed in a 28×28 field with its centre of mass in the middle. MNIST digits are white
     on black, so the drawing is inverted before it goes into the network. Enter guesses, Esc clears.
+  </small>
+
+  <hr>
+  <h2>Inside the network</h2>
+  <div class="diagram-box">
+    <svg id="network-diagram" viewBox="0 0 720 640" role="img"
+         aria-label="All neurons of the network, shaded by activation, with the strongest paths of the signal"></svg>
+    <div class="focus-row">
+      <canvas id="receptive-field" width="28" height="28"></canvas>
+      <span id="focus-caption">Draw a digit, then point at a neuron.</span>
+    </div>
+  </div>
+
+  <hr>
+  <small>
+    Left: the 784 input pixels. Middle: the hidden neurons, one small circle each. Right: the ten output neurons.
+    As above, the darker a neuron, the closer its activation is to 1.
+    A line is one term w·a of the next neuron's z = Σ w·a + b: the weight times the activation that flows along it.
+    Blue lines push the next neuron up, orange lines push it down. The larger |w·a|, the thicker and darker the line.
+    Of the 78,400 input→hidden paths only the strongest 400 are drawn.
+    With no neuron selected, the paths into the answer are bright and the rest are faint.
+    Point at (or tap) a hidden neuron to see its paths and its 784 weights as a picture.
+    Point at an output neuron to see which hidden neurons vote for it.
+    The diagram follows the drawing while you draw.
   </small>
 
 <script>
@@ -192,6 +268,7 @@
     drawingContext.beginPath();
     drawingContext.arc(lastPoint.x, lastPoint.y, PEN_WIDTH / 2, 0, 2 * Math.PI);
     drawingContext.fill();
+    scheduleGuess();
   });
 
   drawingCanvas.addEventListener("pointermove", (event) => {
@@ -204,7 +281,22 @@
     drawingContext.lineTo(point.x, point.y);
     drawingContext.stroke();
     lastPoint = point;
+    scheduleGuess();
   });
+
+  // While the pen moves, guess at most once per screen frame.
+  let guessScheduled = false;
+
+  function scheduleGuess() {
+    if (guessScheduled || network === null) {
+      return;
+    }
+    guessScheduled = true;
+    requestAnimationFrame(() => {
+      guessScheduled = false;
+      guess();
+    });
+  }
 
   drawingCanvas.addEventListener("pointerup", () => { isDrawing = false; });
   drawingCanvas.addEventListener("pointercancel", () => { isDrawing = false; });
@@ -306,9 +398,11 @@
     return 1 / (1 + Math.exp(-z));
   }
 
-  // a' = sigmoid(w a + b) for every layer. Returns the output activations.
+  // a' = sigmoid(w a + b) for every layer. Returns the activations of every
+  // layer, the input first and the output last.
   function feedforward(input) {
     let activations = input;
+    const allLayers = [input];
     for (let layer = 0; layer < network.weights.length; layer++) {
       const weights = network.weights[layer];
       const biases = network.biases[layer];
@@ -324,8 +418,9 @@
         next[j] = sigmoid(z);
       }
       activations = next;
+      allLayers.push(activations);
     }
-    return activations;
+    return allLayers;
   }
 
 
@@ -386,6 +481,350 @@
 
 
   // ---------------------------------------------------------------------
+  // Inside the network: every neuron and the strongest paths of the signal
+  // ---------------------------------------------------------------------
+
+  const diagram = document.getElementById("network-diagram");
+  const fieldContext = document.getElementById("receptive-field").getContext("2d");
+  const focusCaption = document.getElementById("focus-caption");
+
+  // Where everything sits in the 720x640 diagram
+  const CELL = 8;                         // one input pixel
+  const GRID_X = 8;                       // top-left corner of the 28x28 input
+  const GRID_Y = (640 - IMAGE_SIZE * CELL) / 2;
+  const HIDDEN_X = 420;
+  const HIDDEN_TOP = 20;
+  const HIDDEN_HEIGHT = 600;              // the hidden column spans 20..620
+  const OUTPUT_X = 620;
+  const OUTPUT_TOP = 50;
+  const OUTPUT_STEP = 60;
+  const OUTPUT_RADIUS = 14;
+
+  const POSITIVE = [0, 114, 178];   // blue: the path pushes the next neuron up
+  const NEGATIVE = [213, 94, 0];    // orange: the path pushes it down
+  const INPUT_PATHS = 400;          // input→hidden paths drawn with no focus
+  const PATHS_PER_HIDDEN = 80;      // input paths of one selected hidden neuron
+  const VOTERS = 6;                 // hidden neurons traced for one output
+
+  let hiddenCount = 0;
+  let pixelCells = [];
+  let hiddenCircles = [];
+  let outputCircles = [];
+  let outputValues = [];
+  let inputPathGroup = null;
+  let hiddenPathGroup = null;
+
+  // The last forward pass { input, hidden, output }, null when the field is empty
+  let pass = null;
+  // The neuron under the pointer: { layer: "hidden" or "output", index }, or null
+  let focus = null;
+
+  function svgElement(name, attributes) {
+    const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+    for (const [key, value] of Object.entries(attributes)) {
+      element.setAttribute(key, value);
+    }
+    return element;
+  }
+
+  function hiddenY(j) {
+    return HIDDEN_TOP + j * HIDDEN_HEIGHT / Math.max(1, hiddenCount - 1);
+  }
+
+  function outputY(digit) {
+    return OUTPUT_TOP + digit * OUTPUT_STEP;
+  }
+
+  // Centre of input pixel k (pixels go row by row)
+  function pixelX(k) {
+    return GRID_X + (k % IMAGE_SIZE) * CELL + CELL / 2;
+  }
+
+  function pixelY(k) {
+    return GRID_Y + Math.floor(k / IMAGE_SIZE) * CELL + CELL / 2;
+  }
+
+  // Grey for an activation: white = 0, black = 1, as in the output circles above
+  function grey(activation) {
+    const g = Math.round(255 * (1 - activation));
+    return `rgb(${g},${g},${g})`;
+  }
+
+  // Builds the neurons once, after the network is loaded. The paths are
+  // redrawn on every pass, the neurons only change colour.
+  function buildDiagram() {
+    hiddenCount = network.biases[0].length;
+    const hiddenRadius = Math.min(8, 0.42 * HIDDEN_HEIGHT / Math.max(1, hiddenCount - 1));
+    diagram.innerHTML = "";
+
+    const label = (x, y, text, anchor) => {
+      const element = svgElement("text", { x, y, "text-anchor": anchor });
+      element.textContent = text;
+      diagram.append(element);
+    };
+    label(GRID_X, GRID_Y - 10, "input, 28×28 = 784", "start");
+    label(HIDDEN_X, 10, `hidden, ${hiddenCount}`, "middle");
+    label(OUTPUT_X, 22, "output, 10", "middle");
+
+    // Legend in the empty corner above the input grid
+    const legend = [
+      [POSITIVE, "w·a > 0, pushes up"],
+      [NEGATIVE, "w·a < 0, pushes down"],
+    ];
+    legend.forEach(([[r, g, b], text], row) => {
+      const y = 40 + row * 24;
+      diagram.append(svgElement("line", {
+        x1: GRID_X, y1: y - 4, x2: GRID_X + 32, y2: y - 4,
+        stroke: `rgb(${r},${g},${b})`, "stroke-width": 2.5,
+      }));
+      label(GRID_X + 42, y, text, "start");
+    });
+    label(GRID_X, 40 + 2 * 24, "thicker = larger |w·a|", "start");
+    label(GRID_X, 40 + 3 * 24, "darker neuron = a closer to 1", "start");
+
+    // Paths go under the neurons
+    inputPathGroup = svgElement("g", {});
+    hiddenPathGroup = svgElement("g", {});
+    diagram.append(inputPathGroup, hiddenPathGroup);
+
+    pixelCells = [];
+    for (let k = 0; k < IMAGE_SIZE * IMAGE_SIZE; k++) {
+      const cell = svgElement("rect", {
+        x: pixelX(k) - CELL / 2, y: pixelY(k) - CELL / 2, width: CELL, height: CELL,
+        fill: "#fff", stroke: "#e4e4e4", "stroke-width": 0.4,
+      });
+      diagram.append(cell);
+      pixelCells.push(cell);
+    }
+    diagram.append(svgElement("rect", {
+      x: GRID_X, y: GRID_Y, width: IMAGE_SIZE * CELL, height: IMAGE_SIZE * CELL,
+      fill: "none", stroke: "#000", "stroke-width": 1,
+    }));
+
+    hiddenCircles = [];
+    for (let j = 0; j < hiddenCount; j++) {
+      const circle = svgElement("circle", {
+        cx: HIDDEN_X, cy: hiddenY(j), r: hiddenRadius,
+        fill: "#fff", stroke: "#000", "stroke-width": 0.6,
+      });
+      diagram.append(circle);
+      hiddenCircles.push(circle);
+    }
+    // The hidden circles are tiny, so each one gets a wider invisible target
+    const rowHeight = HIDDEN_HEIGHT / Math.max(1, hiddenCount - 1);
+    for (let j = 0; j < hiddenCount; j++) {
+      const target = svgElement("rect", {
+        x: HIDDEN_X - 40, y: hiddenY(j) - rowHeight / 2, width: 80, height: rowHeight,
+        fill: "transparent",
+      });
+      target.addEventListener("pointerenter", () => setFocus({ layer: "hidden", index: j }));
+      target.addEventListener("click", () => setFocus({ layer: "hidden", index: j }));
+      diagram.append(target);
+    }
+
+    outputCircles = [];
+    outputValues = [];
+    for (let digit = 0; digit < 10; digit++) {
+      const circle = svgElement("circle", {
+        cx: OUTPUT_X, cy: outputY(digit), r: OUTPUT_RADIUS,
+        fill: "#fff", stroke: "#000", "stroke-width": 1,
+      });
+      circle.addEventListener("pointerenter", () => setFocus({ layer: "output", index: digit }));
+      circle.addEventListener("click", () => setFocus({ layer: "output", index: digit }));
+      diagram.append(circle);
+      outputCircles.push(circle);
+
+      label(OUTPUT_X + 24, outputY(digit) + 5, String(digit), "start");
+      const value = svgElement("text", { x: OUTPUT_X + 40, y: outputY(digit) + 5 });
+      diagram.append(value);
+      outputValues.push(value);
+    }
+
+    diagram.addEventListener("pointerleave", () => setFocus(null));
+  }
+
+  function setFocus(newFocus) {
+    focus = newFocus;
+    showNetwork();
+  }
+
+  // Colours every neuron by its activation and redraws the paths.
+  function showNetwork() {
+    if (pixelCells.length === 0) {
+      return;   // the network is not loaded yet
+    }
+    const answer = pass ? indexOfMax(pass.output) : -1;
+
+    for (let k = 0; k < pixelCells.length; k++) {
+      pixelCells[k].setAttribute("fill", pass ? grey(pass.input[k]) : "#fff");
+    }
+    for (let j = 0; j < hiddenCount; j++) {
+      const selected = focus && focus.layer === "hidden" && focus.index === j;
+      hiddenCircles[j].setAttribute("fill", pass ? grey(pass.hidden[j]) : "#fff");
+      hiddenCircles[j].setAttribute("stroke-width", selected ? 2 : 0.6);
+    }
+    for (let digit = 0; digit < 10; digit++) {
+      const selected = focus && focus.layer === "output" && focus.index === digit;
+      outputCircles[digit].setAttribute("fill", pass ? grey(pass.output[digit]) : "#fff");
+      outputCircles[digit].setAttribute("stroke-width", selected || digit === answer ? 3 : 1);
+      outputValues[digit].textContent = pass ? pass.output[digit].toFixed(2) : "";
+    }
+
+    drawPaths(answer);
+    showFocus();
+  }
+
+  // A path is one term w·a: weight times the activation that flows along it.
+  // Returns the SVG of one line, its strength relative to the strongest path.
+  function pathLine(x1, y1, x2, y2, term, strongest, dimming) {
+    const strength = Math.min(1, Math.abs(term) / strongest);
+    if (strength < 0.03) {
+      return "";
+    }
+    const [r, g, b] = term > 0 ? POSITIVE : NEGATIVE;
+    const width = (0.3 + 1.7 * strength).toFixed(2);
+    const opacity = (strength * dimming).toFixed(3);
+    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" ` +
+      `stroke="rgb(${r},${g},${b})" stroke-width="${width}" stroke-opacity="${opacity}"/>`;
+  }
+
+  // Input→hidden terms w·x of the given hidden neurons, strongest first.
+  // Only pixels with ink give a term, the others are 0.
+  function inputTerms(hiddenNeurons) {
+    const weights = network.weights[0];
+    const inputCount = IMAGE_SIZE * IMAGE_SIZE;
+    const terms = [];
+    for (const j of hiddenNeurons) {
+      for (let k = 0; k < inputCount; k++) {
+        if (pass.input[k] > 0) {
+          terms.push({ j, k, term: weights[j * inputCount + k] * pass.input[k] });
+        }
+      }
+    }
+    terms.sort((first, second) => Math.abs(second.term) - Math.abs(first.term));
+    return terms;
+  }
+
+  // Hidden→output term w·a from hidden neuron j to output neuron digit
+  function hiddenTerm(j, digit) {
+    return network.weights[1][digit * hiddenCount + j] * pass.hidden[j];
+  }
+
+  function drawPaths(answer) {
+    if (pass === null) {
+      inputPathGroup.innerHTML = "";
+      hiddenPathGroup.innerHTML = "";
+      return;
+    }
+    const allHidden = [...Array(hiddenCount).keys()];
+
+    // Which paths to show, depending on the neuron under the pointer
+    let shownInputTerms;
+    let isBright;   // (j, digit) => is this hidden→output path bright
+    if (focus === null) {
+      shownInputTerms = inputTerms(allHidden).slice(0, INPUT_PATHS);
+      isBright = (j, digit) => digit === answer;
+    } else if (focus.layer === "hidden") {
+      shownInputTerms = inputTerms([focus.index]).slice(0, PATHS_PER_HIDDEN);
+      isBright = (j) => j === focus.index;
+    } else {
+      // The hidden neurons that push this output up the most, and their inputs
+      const digit = focus.index;
+      const voters = allHidden
+        .sort((a, b) => hiddenTerm(b, digit) - hiddenTerm(a, digit))
+        .slice(0, VOTERS);
+      shownInputTerms = inputTerms(voters).slice(0, VOTERS * 40);
+      isBright = (j, d) => d === digit;
+    }
+
+    // Input → hidden
+    let svg = "";
+    const strongestInput = shownInputTerms.length ? Math.abs(shownInputTerms[0].term) : 1;
+    for (const { j, k, term } of shownInputTerms) {
+      svg += pathLine(pixelX(k), pixelY(k), HIDDEN_X, hiddenY(j), term, strongestInput, 1);
+    }
+    inputPathGroup.innerHTML = svg;
+
+    // Hidden → output: all paths, faint unless they are in focus.
+    // The bright paths are scaled by the strongest bright one, the faint ones
+    // by the strongest of all, so a weak selected neuron does not blow up the rest.
+    let strongestBright = 1e-9;
+    let strongestAll = 1e-9;
+    for (let j = 0; j < hiddenCount; j++) {
+      for (let digit = 0; digit < 10; digit++) {
+        const size = Math.abs(hiddenTerm(j, digit));
+        strongestAll = Math.max(strongestAll, size);
+        if (isBright(j, digit)) {
+          strongestBright = Math.max(strongestBright, size);
+        }
+      }
+    }
+    svg = "";
+    for (let j = 0; j < hiddenCount; j++) {
+      for (let digit = 0; digit < 10; digit++) {
+        const bright = isBright(j, digit);
+        svg += pathLine(HIDDEN_X, hiddenY(j), OUTPUT_X, outputY(digit), hiddenTerm(j, digit),
+                        bright ? strongestBright : strongestAll, bright ? 1 : 0.12);
+      }
+    }
+    hiddenPathGroup.innerHTML = svg;
+  }
+
+  // Under the diagram: the weights of the selected hidden neuron as a picture.
+  function showFocus() {
+    fieldContext.clearRect(0, 0, IMAGE_SIZE, IMAGE_SIZE);
+    // The weight picture is only for a hidden neuron. Hidden, it still keeps
+    // its place, so the text does not jump.
+    const showField = focus !== null && focus.layer === "hidden" && pixelCells.length > 0;
+    fieldContext.canvas.style.visibility = showField ? "visible" : "hidden";
+
+    if (focus === null || pixelCells.length === 0) {
+      focusCaption.textContent = pass
+        ? "Point at a neuron. A hidden one shows its weights, an output one shows who votes for it."
+        : "Draw a digit, then point at a neuron.";
+      return;
+    }
+
+    if (focus.layer === "output") {
+      const digit = focus.index;
+      let text = `Output neuron ${digit}`;
+      if (pass) {
+        text += `, a = ${pass.output[digit].toFixed(3)}. Bright lines: the votes w·a of the hidden neurons,` +
+          ` blue for ${digit}, orange against. Input paths: the ${VOTERS} strongest voters for it.`;
+      }
+      focusCaption.textContent = text;
+      return;
+    }
+
+    // A hidden neuron: its 784 incoming weights, blue > 0, orange < 0
+    const j = focus.index;
+    const inputCount = IMAGE_SIZE * IMAGE_SIZE;
+    const weights = network.weights[0].subarray(j * inputCount, (j + 1) * inputCount);
+    let largest = 1e-9;
+    for (const w of weights) {
+      largest = Math.max(largest, Math.abs(w));
+    }
+    const image = fieldContext.createImageData(IMAGE_SIZE, IMAGE_SIZE);
+    for (let k = 0; k < inputCount; k++) {
+      const amount = Math.abs(weights[k]) / largest;
+      const colour = weights[k] > 0 ? POSITIVE : NEGATIVE;
+      for (let channel = 0; channel < 3; channel++) {
+        image.data[4 * k + channel] = Math.round(255 + (colour[channel] - 255) * amount);
+      }
+      image.data[4 * k + 3] = 255;
+    }
+    fieldContext.putImageData(image, 0, 0);
+
+    let text = `Hidden neuron ${j}`;
+    if (pass) {
+      text += `, a = ${pass.hidden[j].toFixed(3)}`;
+    }
+    text += `. The picture: its ${inputCount} weights. Ink on blue turns it on, ink on orange turns it off.`;
+    focusCaption.textContent = text;
+  }
+
+
+  // ---------------------------------------------------------------------
   // Buttons and keys
   // ---------------------------------------------------------------------
 
@@ -398,8 +837,11 @@
       statusLine.textContent = "The field is empty: draw a digit first.";
       return;
     }
+    const layers = feedforward(input);
     showInput(input);
-    showOutputNeurons(feedforward(input));
+    showOutputNeurons(layers[layers.length - 1]);
+    pass = { input: layers[0], hidden: layers[1], output: layers[2] };
+    showNetwork();
   }
 
   function clearAll() {
@@ -408,6 +850,8 @@
     drawingContext.fillStyle = "#000";
     inputContext.clearRect(0, 0, IMAGE_SIZE, IMAGE_SIZE);
     showOutputNeurons(null);
+    pass = null;
+    showNetwork();
   }
 
   guessButton.addEventListener("click", guess);
@@ -457,6 +901,8 @@
         `Network ${data.sizes.join("–")} loaded (${data.cost}). ` +
         `Accuracy on the 10,000 MNIST test images: ${TEST_ACCURACY}%.`;
       guessButton.disabled = false;
+      buildDiagram();
+      showNetwork();
     } catch (error) {
       statusLine.textContent = "Could not load the weights (" + error.message + ").";
     }

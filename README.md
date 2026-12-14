@@ -1,7 +1,8 @@
 # Draw a digit — a from-scratch MNIST network in the browser
 
-A one-page demo: draw a digit with the mouse or a finger, press **Guess**,
-and a neural network names it. The network was written by hand in plain numpy
+A one-page demo: draw a digit with the mouse or a finger, and a neural
+network names it while you draw. Below, the whole network is drawn with every
+neuron shaded by its activation and the strongest paths of the signal. The network was written by hand in plain numpy
 while working through Michael Nielsen's
 [*Neural Networks and Deep Learning*](http://neuralnetworksanddeeplearning.com),
 trained on MNIST, and saved with `Network.save`. The page loads that file and
@@ -34,11 +35,26 @@ The training code is in
 The page also shows the 28×28 image the network actually receives, which
 makes it easy to see when preprocessing, not the network, is the problem.
 
+## Inside the network
+
+Under the drawing the whole network is drawn: the 784 input pixels as a
+28×28 grid, the 100 hidden neurons and the 10 output neurons, each shaded by
+its activation. A line is one term $w \cdot a$ of the next neuron's
+$z = \sum w \cdot a + b$. Blue lines push the next neuron up, orange lines push
+it down, and the larger $|w \cdot a|$, the thicker and darker the line. Of the
+78,400 input→hidden paths only the strongest 400 are drawn.
+
+- With no neuron selected, the paths into the answer are bright.
+- Pointing at a hidden neuron shows its paths and its 784 incoming weights as
+  a 28×28 picture: the shape of ink that turns it on.
+- Pointing at an output neuron shows the votes of all hidden neurons for and
+  against that digit, and the input paths of its strongest voters.
+
 ## Layout
 
 | File | Contents |
 |---|---|
-| `index.html` | the page: drawing, preprocessing, forward pass, output, all in one file |
+| `index.html` | the page: drawing, preprocessing, forward pass, output and the network diagram, all in one file |
 | `network-784-100-10-l2.json` | the trained network, exactly as `Network.save` in `network2.py` writes it: `sizes`, `weights`, `biases`, `cost` |
 | `fonts/` | Computer Modern Unicode (CMU Serif, CMU Typewriter Text), the default LaTeX font, with its license `OFL.txt` |
 
