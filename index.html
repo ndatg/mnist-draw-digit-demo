@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Digit recognition, following Nielsen</title>
+  <style>
+    /* Computer Modern, the default LaTeX font: serif for text, typewriter for
+       numbers. The files are in fonts/, under the SIL Open Font License
+       (fonts/OFL.txt). */
+    @font-face {
+      font-family: "CMU Serif";
+      src: url("fonts/cmu-serif-500-roman.woff2") format("woff2");
+    }
+
+    @font-face {
+      font-family: "CMU Typewriter Text";
+      src: url("fonts/cmu-typewriter-text-500-roman.woff2") format("woff2");
+    }
+
+    html {
+      color-scheme: light;
+      background: #fff;
+    }
+
+    body {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 16px;
+      background: #fff;
+      color: #000;
+      font: 17px/1.5 "CMU Serif", Georgia, "Times New Roman", serif;
+    }
+
+    h1 {
+      font-size: 28px;
+      font-weight: normal;
+      margin: 16px 0 4px;
+    }
+
+    hr {
+      border: 0;
+      border-top: 1px solid #000;
+      margin: 12px 0;
+    }
+
+    small {
+      color: #444;
+    }
+
+    button {
+      font: 16px "CMU Serif", Georgia, serif;
+      min-height: 36px;
+      padding: 2px 14px;
+      margin: 8px 8px 0 0;
+    }
+
+    /* The drawing area */
+    #drawing {
+      display: block;
+      width: 280px;
+      max-width: 100%;
+      aspect-ratio: 1;
+      border: 1px solid #000;
+      cursor: crosshair;
+      touch-action: none;   /* drawing with a finger must not scroll the page */
+    }
+
+    /* The 28x28 network input, shown 3x larger with sharp pixels */
+    #network-input {
+      width: 84px;
+      height: 84px;
+      image-rendering: pixelated;
+      border: 1px solid #000;
+    }
+
+    #output-neurons {
+      display: block;
+      max-width: 100%;
+      font: 15px "CMU Typewriter Text", "Courier New", monospace;
+    }
+
+    .layout {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 24px;
+      align-items: flex-start;
+    }
+
+    .results {
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+    }
+  </style>
+</head>
+<body>
+  <h1>Handwritten digit recognition, following Nielsen</h1>
+  <small>
+    The network from chapters 1–3 of Michael Nielsen's book
+    <a href="http://neuralnetworksanddeeplearning.com/"><i>Neural Networks and Deep Learning</i></a>.
+    [784, 100, 10], sigmoid neurons, cross-entropy cost, L2 regularization (λ = 5),
+    written from scratch in NumPy and trained on MNIST. The forward pass runs in your browser.
+  </small>
+  <hr>
+
+  <!-- Left: drawing and buttons. Right: what the network sees and answers.
+       On a narrow screen the right part moves under the left one. -->
+  <div class="layout">
+    <div>
+      <canvas id="drawing" width="280" height="280"></canvas>
+      <button id="guess-button" disabled>Guess</button>
+      <button id="clear-button">Clear</button>
+    </div>
+    <div class="results">
+      <div>
+        <canvas id="network-input" width="28" height="28"></canvas><br>
+        <small>network input,<br>28×28</small>
+      </div>
+      <svg id="output-neurons" width="210" height="320" role="img" aria-label="Activations of the ten output neurons"></svg>
+    </div>
+  </div>
+  <p id="status">Loading weights…</p>
+
+  <hr>
+  <small>
+    Each circle is one output neuron: the darker it is, the closer its activation σ(z) is to 1.
+    The answer is the darkest one. The ten activations are separate sigmoids, so they do not add up to 1.<br>
+    Preprocessing follows MNIST: the drawing is cropped to the ink, scaled so that its longer side is
+    20 pixels, and placed in a 28×28 field with its centre of mass in the middle. MNIST digits are white
+    on black, so the drawing is inverted before it goes into the network. Enter guesses, Esc clears.
+  </small>
+
+<script>
+{
+  // ---------------------------------------------------------------------
+  // Page elements
+  // ---------------------------------------------------------------------
+
+  const drawingCanvas = document.getElementById("drawing");
+  const drawingContext = drawingCanvas.getContext("2d");
+
+  const inputCanvas = document.getElementById("network-input");
+  const inputContext = inputCanvas.getContext("2d");
+
+  const outputNeurons = document.getElementById("output-neurons");
+  const guessButton = document.getElementById("guess-button");
+  const clearButton = document.getElementById("clear-button");
+  const statusLine = document.getElementById("status");
+
+  const DRAWING_SIZE = 280;   // the drawing canvas is 280x280 pixels
+  const IMAGE_SIZE = 28;      // MNIST images are 28x28
+  const DIGIT_BOX = 20;       // MNIST digits fit into a 20x20 box
+  const PEN_WIDTH = 20;
+
+  // The trained network and its accuracy, measured after training
+  const NETWORK_FILE = "network-784-100-10-l2.json";
+  const TEST_ACCURACY = 97.88;
+
+  // The trained network: weights[l] and biases[l] for each layer l.
+  // weights[l] is stored row by row: row j holds the weights of neuron j.
+  let network = null;
+
+
+  // ---------------------------------------------------------------------
+  // Drawing with the mouse or a finger
+  // ---------------------------------------------------------------------
+
+  let isDrawing = false;
+  let lastPoint = null;
+
+  drawingContext.lineCap = "round";
+  drawingContext.lineJoin = "round";
+  drawingContext.lineWidth = PEN_WIDTH;
+  drawingContext.strokeStyle = "#000";
+  drawingContext.fillStyle = "#000";
+
+  // Mouse position in canvas pixels (the canvas can be shown smaller on a phone).
+  function pointerPosition(event) {
+    const rect = drawingCanvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) * DRAWING_SIZE / rect.width;
+    const y = (event.clientY - rect.top) * DRAWING_SIZE / rect.height;
+    return { x, y };
+  }
+
+  drawingCanvas.addEventListener("pointerdown", (event) => {
+    isDrawing = true;
+    lastPoint = pointerPosition(event);
+    drawingCanvas.setPointerCapture(event.pointerId);
+
+    // A single click leaves a dot
+    drawingContext.beginPath();
+    drawingContext.arc(lastPoint.x, lastPoint.y, PEN_WIDTH / 2, 0, 2 * Math.PI);
+    drawingContext.fill();
+  });
+
+  drawingCanvas.addEventListener("pointermove", (event) => {
+    if (!isDrawing) {
+      return;
+    }
+    const point = pointerPosition(event);
+    drawingContext.beginPath();
+    drawingContext.moveTo(lastPoint.x, lastPoint.y);
+    drawingContext.lineTo(point.x, point.y);
+    drawingContext.stroke();
+    lastPoint = point;
+  });
+
+  drawingCanvas.addEventListener("pointerup", () => { isDrawing = false; });
+  drawingCanvas.addEventListener("pointercancel", () => { isDrawing = false; });
+
+
+  // ---------------------------------------------------------------------
+  // Turning the drawing into a network input, the way MNIST was made
+  // ---------------------------------------------------------------------
+
+  // Returns 784 numbers from 0 (paper) to 1 (ink), row by row,
+  // or null if nothing is drawn.
+  function drawingToInput() {
+    // 1. Ink amount of every pixel: 1 - brightness, so black ink = 1.
+    const pixels = drawingContext.getImageData(0, 0, DRAWING_SIZE, DRAWING_SIZE).data;
+    const ink = new Float32Array(DRAWING_SIZE * DRAWING_SIZE);
+    for (let i = 0; i < ink.length; i++) {
+      const red = pixels[4 * i];   // the drawing is grey, so the red channel is enough
+      ink[i] = 1 - red / 255;
+    }
+
+    // 2. The smallest rectangle that holds all the ink.
+    let left = DRAWING_SIZE, right = -1, top = DRAWING_SIZE, bottom = -1;
+    for (let y = 0; y < DRAWING_SIZE; y++) {
+      for (let x = 0; x < DRAWING_SIZE; x++) {
+        if (ink[y * DRAWING_SIZE + x] > 0.1) {
+          left = Math.min(left, x);
+          right = Math.max(right, x);
+          top = Math.min(top, y);
+          bottom = Math.max(bottom, y);
+        }
+      }
+    }
+    if (right < 0) {
+      return null;
+    }
+
+    // 3. Shrink that rectangle so its longer side becomes 20 pixels, keeping
+    //    the proportions. Each small pixel is the average of the big pixels
+    //    that fall into it.
+    const inkWidth = right - left + 1;
+    const inkHeight = bottom - top + 1;
+    const scale = DIGIT_BOX / Math.max(inkWidth, inkHeight);
+    const digitWidth = Math.max(1, Math.round(inkWidth * scale));
+    const digitHeight = Math.max(1, Math.round(inkHeight * scale));
+
+    const digit = new Float32Array(digitWidth * digitHeight);
+    const count = new Float32Array(digitWidth * digitHeight);
+    for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
+        const col = Math.min(digitWidth - 1, Math.floor((x - left) * digitWidth / inkWidth));
+        const row = Math.min(digitHeight - 1, Math.floor((y - top) * digitHeight / inkHeight));
+        digit[row * digitWidth + col] += ink[y * DRAWING_SIZE + x];
+        count[row * digitWidth + col] += 1;
+      }
+    }
+    for (let i = 0; i < digit.length; i++) {
+      digit[i] = count[i] > 0 ? digit[i] / count[i] : 0;
+    }
+
+    // 4. Centre of mass of the shrunk digit.
+    let mass = 0, centreX = 0, centreY = 0;
+    for (let row = 0; row < digitHeight; row++) {
+      for (let col = 0; col < digitWidth; col++) {
+        const value = digit[row * digitWidth + col];
+        mass += value;
+        centreX += value * col;
+        centreY += value * row;
+      }
+    }
+    centreX /= mass;
+    centreY /= mass;
+
+    // 5. Put the digit into a 28x28 field so that its centre of mass is in
+    //    the middle (13.5, 13.5), without pushing it over the edge.
+    const middle = (IMAGE_SIZE - 1) / 2;
+    const shiftX = clamp(Math.round(middle - centreX), 0, IMAGE_SIZE - digitWidth);
+    const shiftY = clamp(Math.round(middle - centreY), 0, IMAGE_SIZE - digitHeight);
+
+    const input = new Float32Array(IMAGE_SIZE * IMAGE_SIZE);
+    for (let row = 0; row < digitHeight; row++) {
+      for (let col = 0; col < digitWidth; col++) {
+        const value = digit[row * digitWidth + col];
+        input[(row + shiftY) * IMAGE_SIZE + (col + shiftX)] = Math.min(1, value);
+      }
+    }
+    return input;
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+
+  // ---------------------------------------------------------------------
+  // The network: the same feedforward as in network2.py
+  // ---------------------------------------------------------------------
+
+  function sigmoid(z) {
+    return 1 / (1 + Math.exp(-z));
+  }
+
+  // a' = sigmoid(w a + b) for every layer. Returns the output activations.
+  function feedforward(input) {
+    let activations = input;
+    for (let layer = 0; layer < network.weights.length; layer++) {
+      const weights = network.weights[layer];
+      const biases = network.biases[layer];
+      const neuronCount = biases.length;
+      const inputCount = activations.length;
+
+      const next = new Float32Array(neuronCount);
+      for (let j = 0; j < neuronCount; j++) {
+        let z = biases[j];
+        for (let k = 0; k < inputCount; k++) {
+          z += weights[j * inputCount + k] * activations[k];
+        }
+        next[j] = sigmoid(z);
+      }
+      activations = next;
+    }
+    return activations;
+  }
+
+
+  // ---------------------------------------------------------------------
+  // Showing the results
+  // ---------------------------------------------------------------------
+
+  // Draws the 28x28 input as the network sees it, dark ink on white.
+  function showInput(input) {
+    const image = inputContext.createImageData(IMAGE_SIZE, IMAGE_SIZE);
+    for (let i = 0; i < input.length; i++) {
+      const brightness = 255 - Math.round(input[i] * 255);
+      image.data[4 * i] = brightness;       // red
+      image.data[4 * i + 1] = brightness;   // green
+      image.data[4 * i + 2] = brightness;   // blue
+      image.data[4 * i + 3] = 255;          // opaque
+    }
+    inputContext.putImageData(image, 0, 0);
+  }
+
+  // Draws the ten output neurons as circles: white = 0, black = 1.
+  // outputs is null before the first guess.
+  function showOutputNeurons(outputs) {
+    const answer = outputs ? indexOfMax(outputs) : -1;
+    let svg = "";
+
+    for (let digit = 0; digit < 10; digit++) {
+      const y = 16 + digit * 28;
+      const activation = outputs ? outputs[digit] : 0;
+      const grey = Math.round(255 * (1 - activation));
+      const border = digit === answer ? 3 : 1;
+      const label = outputs ? activation.toFixed(3) : "—";
+
+      svg += `<text x="0" y="${y + 5}">${digit}</text>`;
+      svg += `<circle cx="38" cy="${y}" r="12" fill="rgb(${grey},${grey},${grey})" stroke="#000" stroke-width="${border}"/>`;
+      svg += `<text x="62" y="${y + 5}">${label}</text>`;
+      if (digit === answer) {
+        svg += `<text x="122" y="${y + 5}">&lt;- answer</text>`;
+      }
+    }
+
+    if (outputs) {
+      const sum = outputs.reduce((total, value) => total + value, 0);
+      svg += `<text x="0" y="${16 + 10 * 28 + 4}">sum = ${sum.toFixed(3)}</text>`;
+    }
+    outputNeurons.innerHTML = svg;
+  }
+
+  function indexOfMax(values) {
+    let best = 0;
+    for (let i = 1; i < values.length; i++) {
+      if (values[i] > values[best]) {
+        best = i;
+      }
+    }
+    return best;
+  }
+
+
+  // ---------------------------------------------------------------------
+  // Buttons and keys
+  // ---------------------------------------------------------------------
+
+  function guess() {
+    if (network === null) {
+      return;
+    }
+    const input = drawingToInput();
+    if (input === null) {
+      statusLine.textContent = "The field is empty: draw a digit first.";
+      return;
+    }
+    showInput(input);
+    showOutputNeurons(feedforward(input));
+  }
+
+  function clearAll() {
+    drawingContext.fillStyle = "#fff";
+    drawingContext.fillRect(0, 0, DRAWING_SIZE, DRAWING_SIZE);
+    drawingContext.fillStyle = "#000";
+    inputContext.clearRect(0, 0, IMAGE_SIZE, IMAGE_SIZE);
+    showOutputNeurons(null);
+  }
+
+  guessButton.addEventListener("click", guess);
+  clearButton.addEventListener("click", clearAll);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") guess();
+    if (event.key === "Escape") clearAll();
+  });
+
+  clearAll();
+
+
+  // ---------------------------------------------------------------------
+  // Loading the trained network saved by Network.save in network2.py
+  // ---------------------------------------------------------------------
+
+  // The file is exactly what Network.save writes:
+  //   { sizes, weights: [layer][neuron][input], biases: [layer][neuron][0], cost }
+  // Each weight matrix is flattened row by row (row j = the weights of neuron j),
+  // and each bias column becomes a plain list.
+  async function loadNetwork() {
+    try {
+      const response = await fetch(NETWORK_FILE);
+      if (!response.ok) {
+        throw new Error("HTTP " + response.status);
+      }
+
+      // Read the file piece by piece to show how much has arrived.
+      const reader = response.body.getReader();
+      const pieces = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        pieces.push(value);
+        received += value.length;
+        statusLine.textContent = `Loading weights… ${Math.round(received / 1024)} KB`;
+      }
+      const text = new TextDecoder().decode(await new Blob(pieces).arrayBuffer());
+      const data = JSON.parse(text);
+
+      network = {
+        weights: data.weights.map((matrix) => Float32Array.from(matrix.flat())),
+        biases: data.biases.map((column) => Float32Array.from(column.map((row) => row[0]))),
+      };
+      statusLine.textContent =
+        `Network ${data.sizes.join("–")} loaded (${data.cost}). ` +
+        `Accuracy on the 10,000 MNIST test images: ${TEST_ACCURACY}%.`;
+      guessButton.disabled = false;
+    } catch (error) {
+      statusLine.textContent = "Could not load the weights (" + error.message + ").";
+    }
+  }
+
+  loadNetwork();
+}
+</script>
+</body>
+</html>
