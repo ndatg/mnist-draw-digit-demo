@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Digit recognition, following Nielsen</title>
+
   <style>
     /* Computer Modern, the default LaTeX font: serif for text, typewriter for
        numbers. The files are in fonts/, under the SIL Open Font License
@@ -582,11 +583,6 @@
     label(GRID_X, 40 + 2 * 24, "thicker = larger |w·a|", "start");
     label(GRID_X, 40 + 3 * 24, "darker neuron = a closer to 1", "start");
 
-    // Paths go under the neurons
-    inputPathGroup = svgElement("g", {});
-    hiddenPathGroup = svgElement("g", {});
-    diagram.append(inputPathGroup, hiddenPathGroup);
-
     pixelCells = [];
     for (let k = 0; k < IMAGE_SIZE * IMAGE_SIZE; k++) {
       const cell = svgElement("rect", {
@@ -600,6 +596,12 @@
       x: GRID_X, y: GRID_Y, width: IMAGE_SIZE * CELL, height: IMAGE_SIZE * CELL,
       fill: "none", stroke: "#000", "stroke-width": 1,
     }));
+
+    // Paths go over the pixel grid, so each one visibly starts at its pixel,
+    // and under the neurons
+    inputPathGroup = svgElement("g", {});
+    hiddenPathGroup = svgElement("g", {});
+    diagram.append(inputPathGroup, hiddenPathGroup);
 
     hiddenCircles = [];
     for (let j = 0; j < hiddenCount; j++) {
@@ -740,8 +742,17 @@
     // Input → hidden
     let svg = "";
     const strongestInput = shownInputTerms.length ? Math.abs(shownInputTerms[0].term) : 1;
+    const sourcePixels = new Set();
     for (const { j, k, term } of shownInputTerms) {
-      svg += pathLine(pixelX(k), pixelY(k), HIDDEN_X, hiddenY(j), term, strongestInput, 1);
+      const line = pathLine(pixelX(k), pixelY(k), HIDDEN_X, hiddenY(j), term, strongestInput, 1);
+      svg += line;
+      if (line !== "") {
+        sourcePixels.add(k);
+      }
+    }
+    // A dot in the centre of every pixel a drawn path starts from
+    for (const k of sourcePixels) {
+      svg += `<circle cx="${pixelX(k)}" cy="${pixelY(k)}" r="1.6" fill="#fff" stroke="#000" stroke-width="0.6"/>`;
     }
     inputPathGroup.innerHTML = svg;
 
